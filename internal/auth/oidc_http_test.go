@@ -37,6 +37,11 @@ type oidcHTTPEnv struct {
 
 func newOIDCHTTPEnv(t *testing.T, configure func(*testing.T, *fullOIDCFixture)) *oidcHTTPEnv {
 	t.Helper()
+	return newOIDCHTTPEnvWithFrontendURL(t, configure, "")
+}
+
+func newOIDCHTTPEnvWithFrontendURL(t *testing.T, configure func(*testing.T, *fullOIDCFixture), frontendURL string) *oidcHTTPEnv {
+	t.Helper()
 	f, idp := newFullOIDCFixture(t)
 	if configure != nil {
 		configure(t, f)
@@ -56,6 +61,7 @@ func newOIDCHTTPEnv(t *testing.T, configure func(*testing.T, *fullOIDCFixture)) 
 		ClientID:          "carbon-panel",
 		ClientSecret:      "fixture-secret",
 		RedirectURL:       ts.URL + "/api/v1/auth/oidc/callback",
+		FrontendURL:       frontendURL,
 		RoleClaim:         "groups",
 		RoleMapping:       map[string]string{"user": "user"},
 		AbsentClaimPolicy: "deny",
@@ -176,6 +182,43 @@ func readOIDCHTTPBody(t *testing.T, resp *http.Response) string {
 
 func oidcCallbackQuery(code, state string) url.Values {
 	return url.Values{"code": {code}, "state": {state}}
+}
+
+// TestOIDCCallbackRedirectsToConfiguredFrontendURL keeps post-auth browser
+// redirects on the Vite dev origin while the callback itself stays on the
+// registered API URL.
+func TestOIDCCallbackRedirectsToConfiguredFrontendURL(t *testing.T) {
+	env := newOIDCHTTPEnvWithFrontendURL(t, nil, "http://localhost:5174/")
+
+	authorize := env.login(t)
+	state := authorize.Query().Get("state")
+	env.fixture.nonce = authorize.Query().Get("nonce")
+
+	cb := env.callback(t, oidcCallbackQuery("fixture-code", state), false)
+	if cb.Scheme != "http" || cb.Host != "localhost:5174" || cb.Path != "/login" {
+		t.Fatalf("success redirect = %s, want http://localhost:5174/login?code=...", cb)
+	}
+	if cb.Query().Get("code") == "" || cb.Query().Get("error") != "" {
+		t.Fatalf("success redirect query = %s", cb.RawQuery)
+	}
+
+	rejected := env.callback(t, oidcCallbackQuery("fixture-code", "mismatched-state"), false)
+	if rejected.Scheme != "http" || rejected.Host != "localhost:5174" || rejected.Path != "/login" {
+		t.Fatalf("error redirect = %s, want http://localhost:5174/login?error=...", rejected)
+	}
+	if rejected.Query().Get("error") != "invalid_state" {
+		t.Fatalf("error redirect query = %s, want invalid_state", rejected.RawQuery)
+	}
+}
+
+func TestOIDCRejectsInvalidFrontendURL(t *testing.T) {
+	m, store := newTestManager(t, testAuthConfig())
+	if _, err := NewOIDCHandler(m, store, &config.OIDCConfig{
+		Enabled: true, IssuerURI: "https://issuer.invalid", ClientID: "client",
+		FrontendURL: "http://localhost:5174?next=evil",
+	}, logger.New()); err == nil {
+		t.Fatal("NewOIDCHandler accepted a frontend_url with a query")
+	}
 }
 
 // TestOIDCRestHandlersOverHTTPSuccessAndRotation walks the complete browser

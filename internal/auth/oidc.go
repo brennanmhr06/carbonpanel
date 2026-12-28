@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -203,6 +204,9 @@ func NewOIDCHandler(manager *Manager, store *db.Store, cfg *config.OIDCConfig, l
 	if !cfg.Enabled {
 		return h, nil
 	}
+	if _, err := config.NormalizeOIDCFrontendURL(cfg.FrontendURL); err != nil {
+		return nil, fmt.Errorf("invalid oidc frontend_url: %w", err)
+	}
 
 	var httpClient *http.Client
 	if oidcInsecureSkipVerify(cfg.SkipTLSVerify) {
@@ -273,6 +277,31 @@ func (h *OIDCHandler) IsEnabled() bool {
 	return h.config != nil && h.config.Enabled && h.provider != nil
 }
 
+// ProviderName returns the display label for the configured OIDC provider.
+// It is presentation only; identity remains bound to the exact issuer URI.
+func (h *OIDCHandler) ProviderName() string {
+	if h == nil || h.config == nil {
+		return ""
+	}
+	return OIDCProviderDisplayName(h.config.IssuerURI)
+}
+
+// OIDCProviderDisplayName maps well-known issuer hosts to the provider name
+// shown on the sign-in button. Unknown or malformed issuers keep the generic
+// SSO label rather than guessing from arbitrary configuration text.
+func OIDCProviderDisplayName(issuerURI string) string {
+	u, err := url.Parse(strings.TrimSpace(issuerURI))
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "discord.com", "discordapp.com":
+		return "Discord"
+	default:
+		return ""
+	}
+}
+
 func (h *OIDCHandler) sessionTimeout() int {
 	if h.manager != nil && h.manager.config != nil && h.manager.config.SessionTimeout > 0 {
 		return h.manager.config.SessionTimeout
@@ -291,8 +320,22 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func writeCanonicalError(w http.ResponseWriter, r *http.Request, code string) {
-	http.Redirect(w, r, "/login?error="+code, http.StatusFound)
+// frontendRedirect returns pathAndQuery prefixed with the configured frontend
+// base when the UI is served from another origin (for example the Vite dev
+// server). With no FrontendURL it keeps the historical same-origin redirect.
+func (h *OIDCHandler) frontendRedirect(pathAndQuery string) string {
+	if h == nil || h.config == nil {
+		return pathAndQuery
+	}
+	base, err := config.NormalizeOIDCFrontendURL(h.config.FrontendURL)
+	if err != nil || base == "" {
+		return pathAndQuery
+	}
+	return base + pathAndQuery
+}
+
+func (h *OIDCHandler) writeCanonicalError(w http.ResponseWriter, r *http.Request, code string) {
+	http.Redirect(w, r, h.frontendRedirect("/login?error="+code), http.StatusFound)
 }
 
 // emitAudit writes a redacted, allowlisted security event. Values such as
@@ -320,7 +363,7 @@ func (h *OIDCHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	if ok, wait := h.loginThrottle.Allow("start:" + ip); !ok {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(wait.Seconds())+1))
-		writeCanonicalError(w, r, "locked_out")
+		h.writeCanonicalError(w, r, "locked_out")
 		return
 	}
 
@@ -331,7 +374,7 @@ func (h *OIDCHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		link = h.linkStore.consume(r.URL.Query().Get(oidcLinkQuery), linkBrowser(r))
 		if !h.liveLink(r.Context(), link) {
 			h.emitAudit("oidc.link.started", "rejected", h.config.IssuerURI, "", "", "invalid_or_ineligible_intent")
-			writeCanonicalError(w, r, "link_invalid")
+			h.writeCanonicalError(w, r, "link_invalid")
 			return
 		}
 	} else if linkBrowser(r) != "" {
@@ -399,7 +442,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	if ok, wait := h.callbackThrottle.Allow("callback:" + ip); !ok {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(wait.Seconds())+1))
-		writeCanonicalError(w, r, "locked_out")
+		h.writeCanonicalError(w, r, "locked_out")
 		return
 	}
 
@@ -409,7 +452,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		// Best-effort consume so a mismatched callback cannot leave a live tx.
 		h.txStore.consume(queryState)
 		h.emitAudit("oidc.login.callback", "rejected", h.config.IssuerURI, "", "", "invalid_state")
-		writeCanonicalError(w, r, "invalid_state")
+		h.writeCanonicalError(w, r, "invalid_state")
 		return
 	}
 
@@ -418,7 +461,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	tx, ok := h.txStore.consume(queryState)
 	if !ok || tx.Issuer != h.config.IssuerURI {
 		h.emitAudit("oidc.login.callback", "rejected", h.config.IssuerURI, "", "", "invalid_or_replayed_state")
-		writeCanonicalError(w, r, "invalid_state")
+		h.writeCanonicalError(w, r, "invalid_state")
 		return
 	}
 
@@ -428,15 +471,15 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	reject := func(code string) {
 		if tx.Link != nil {
-			writeLinkResult(w, r, code)
+			h.writeLinkResult(w, r, code)
 			return
 		}
-		writeCanonicalError(w, r, code)
+		h.writeCanonicalError(w, r, code)
 	}
 	if tx.Link != nil {
 		if !sameOIDCState(linkBrowser(r), tx.Link.browser) || !h.liveLink(r.Context(), tx.Link) {
 			h.emitAudit("oidc.link.completed", "rejected", h.config.IssuerURI, "", tx.Link.userID, "invalid_or_ineligible_intent")
-			writeCanonicalError(w, r, "link_invalid")
+			h.writeCanonicalError(w, r, "link_invalid")
 			return
 		}
 		http.SetCookie(w, h.linkCookie("", -1, r.TLS != nil))
@@ -583,7 +626,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		// Recheck expiry here because IdP calls can take time. The write also
 		// checks the live session and local grant inside the transaction.
 		if !h.liveLink(ctx, tx.Link) {
-			writeCanonicalError(w, r, "link_invalid")
+			h.writeCanonicalError(w, r, "link_invalid")
 			return
 		}
 		linked, added, removed, err := h.store.LinkOIDCIdentity(ctx, tx.Link.userID, idToken.Issuer, sub, tx.Link.sessionID, desired, privileged)
@@ -593,7 +636,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 			case errors.Is(err, db.ErrOIDCLinkRequired):
 				reject("link_required")
 			case errors.Is(err, db.ErrOIDCLinkIneligible):
-				writeCanonicalError(w, r, "link_invalid")
+				h.writeCanonicalError(w, r, "link_invalid")
 			case errors.Is(err, db.ErrOIDCRoleConflict):
 				reject("role_conflict")
 			default:
@@ -603,7 +646,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		h.emitAudit("oidc.link.completed", "ok", idToken.Issuer, hash, linked.ID,
 			fmt.Sprintf("added=%d removed=%d", len(added), len(removed)))
-		writeLinkResult(w, r, "success")
+		h.writeLinkResult(w, r, "success")
 		return
 	}
 
@@ -668,7 +711,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	h.emitAudit("oidc.login.succeeded", "ok", h.config.IssuerURI, hash, user.ID,
 		fmt.Sprintf("added=%d removed=%d", len(added), len(removed)))
-	http.Redirect(w, r, "/login?code="+exchangeCode, http.StatusFound)
+	http.Redirect(w, r, h.frontendRedirect("/login?code="+exchangeCode), http.StatusFound)
 }
 
 func (h *OIDCHandler) revokeUnmappedAccess(ctx context.Context, issuer, sub string) error {

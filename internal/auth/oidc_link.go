@@ -130,8 +130,8 @@ func (h *OIDCHandler) liveLink(ctx context.Context, intent *oidcLinkIntent) bool
 	return err == nil && ok
 }
 
-func writeLinkResult(w http.ResponseWriter, r *http.Request, result string) {
+func (h *OIDCHandler) writeLinkResult(w http.ResponseWriter, r *http.Request, result string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	http.Redirect(w, r, oidcLinkPage+result, http.StatusFound)
+	http.Redirect(w, r, h.frontendRedirect(oidcLinkPage+result), http.StatusFound)
 }
