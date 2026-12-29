@@ -42,6 +42,8 @@ var ErrLinkRequired = errors.New("oidc identity requires explicit local admin li
 
 const (
 	oidcStateCookie    = "oidc_state"
+	oidcBrowserCookie  = "oidc_browser"
+	oidcAPIPath        = "/api/v1/auth/oidc"
 	oidcSource         = "oidc"
 	oidcLinkQuery      = "link_token"
 	maxExtraClaimsBody = 1 << 20 // 1 MiB; bounded even if the operator URL misbehaves
@@ -77,6 +79,7 @@ type oidcTransaction struct {
 	State        string
 	Nonce        string
 	CodeVerifier string
+	Browser      string
 	CreatedAt    time.Time
 	Issuer       string
 	RedirectURL  string
@@ -137,10 +140,12 @@ func (s *oidcTxStore) consume(state string) (*oidcTransaction, bool) {
 }
 
 // oidcExchange is a one-time code that hands the SPA its session token without
-// ever placing that token in a URL, Referer, history entry or access log.
+// ever placing that token in a URL, Referer, history entry or access log. It is
+// bound to the browser-held secret created at login rather than a transport IP,
+// which changes when redemption passes through the frontend dev proxy.
 type oidcExchange struct {
 	Token     string
-	RemoteIP  string
+	Browser   string
 	CreatedAt time.Time
 }
 
@@ -156,7 +161,10 @@ func newOIDCExchangeStore() *oidcExchangeStore {
 	return &oidcExchangeStore{entries: make(map[string]*oidcExchange), max: 1000, ttl: time.Minute, now: time.Now}
 }
 
-func (s *oidcExchangeStore) create(token, remoteIP string) (string, error) {
+func (s *oidcExchangeStore) create(token, browser string) (string, error) {
+	if browser == "" {
+		return "", errors.New("oidc exchange browser binding is required")
+	}
 	code, err := generateState()
 	if err != nil {
 		return "", err
@@ -172,13 +180,13 @@ func (s *oidcExchangeStore) create(token, remoteIP string) (string, error) {
 	if len(s.entries) >= s.max {
 		return "", errors.New("oidc exchange store at capacity")
 	}
-	s.entries[code] = &oidcExchange{Token: token, RemoteIP: remoteIP, CreatedAt: now}
+	s.entries[code] = &oidcExchange{Token: token, Browser: browser, CreatedAt: now}
 	return code, nil
 }
 
-// consume redeems the code once and only for the client that started the
-// callback. A mismatched client consumes the code without receiving a token.
-func (s *oidcExchangeStore) consume(code, remoteIP string) (string, bool) {
+// consume redeems the code once and only for the browser that started the
+// callback. A mismatched browser consumes the code without receiving a token.
+func (s *oidcExchangeStore) consume(code, browser string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.entries[code]
@@ -186,7 +194,7 @@ func (s *oidcExchangeStore) consume(code, remoteIP string) (string, bool) {
 		return "", false
 	}
 	delete(s.entries, code)
-	if s.now().Sub(entry.CreatedAt) > s.ttl || subtle.ConstantTimeCompare([]byte(entry.RemoteIP), []byte(remoteIP)) != 1 {
+	if s.now().Sub(entry.CreatedAt) > s.ttl || !sameOIDCSecret(entry.Browser, browser) {
 		return "", false
 	}
 	return entry.Token, true
@@ -309,6 +317,26 @@ func (h *OIDCHandler) sessionTimeout() int {
 	return 3600
 }
 
+func (h *OIDCHandler) browserBindingCookie(value string, maxAge int, tls bool) *http.Cookie {
+	return &http.Cookie{
+		Name:     oidcBrowserCookie,
+		Value:    value,
+		Path:     oidcAPIPath,
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   tls || h.config.CookieSecure,
+	}
+}
+
+func browserBinding(r *http.Request) string {
+	cookie, err := r.Cookie(oidcBrowserCookie)
+	if err != nil {
+		return ""
+	}
+	return cookie.Value
+}
+
 func clientIP(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -397,11 +425,17 @@ func (h *OIDCHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	verifier := base64.RawURLEncoding.EncodeToString(verifierRaw)
+	browserValue, err := generateState()
+	if err != nil {
+		http.Error(w, "Failed to generate browser binding", http.StatusInternalServerError)
+		return
+	}
 
 	tx := &oidcTransaction{
 		State:        state,
 		Nonce:        nonce,
 		CodeVerifier: verifier,
+		Browser:      browserValue,
 		CreatedAt:    time.Now(),
 		Issuer:       h.config.IssuerURI,
 		RedirectURL:  h.config.RedirectURL,
@@ -423,6 +457,7 @@ func (h *OIDCHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		Secure:   r.TLS != nil || h.config.CookieSecure,
 	}
 	http.SetCookie(w, cookie)
+	http.SetCookie(w, h.browserBindingCookie(browserValue, 300, r.TLS != nil))
 
 	options := []oauth2.AuthCodeOption{oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier)}
 	if link != nil {
@@ -448,7 +483,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	stateCookie, err := r.Cookie(oidcStateCookie)
 	queryState := r.URL.Query().Get("state")
-	if err != nil || !sameOIDCState(stateCookie.Value, queryState) {
+	if err != nil || !sameOIDCSecret(stateCookie.Value, queryState) {
 		// Best-effort consume so a mismatched callback cannot leave a live tx.
 		h.txStore.consume(queryState)
 		h.emitAudit("oidc.login.callback", "rejected", h.config.IssuerURI, "", "", "invalid_state")
@@ -469,6 +504,20 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	// atomic transaction consume above is.
 	http.SetCookie(w, &http.Cookie{Name: oidcStateCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: r.TLS != nil || h.config.CookieSecure})
 
+	// The browser-binding cookie is set for the host at login, survives the
+	// callback redirect to the frontend origin on the same host (ports are not
+	// part of cookie scope), and must match the transaction before any IdP work.
+	if !sameOIDCSecret(tx.Browser, browserBinding(r)) {
+		if tx.Link != nil {
+			h.emitAudit("oidc.link.completed", "rejected", h.config.IssuerURI, "", tx.Link.userID, "invalid_browser_binding")
+			h.writeCanonicalError(w, r, "link_invalid")
+			return
+		}
+		h.emitAudit("oidc.login.callback", "rejected", h.config.IssuerURI, "", "", "invalid_browser_binding")
+		h.writeCanonicalError(w, r, "invalid_state")
+		return
+	}
+
 	reject := func(code string) {
 		if tx.Link != nil {
 			h.writeLinkResult(w, r, code)
@@ -477,7 +526,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		h.writeCanonicalError(w, r, code)
 	}
 	if tx.Link != nil {
-		if !sameOIDCState(linkBrowser(r), tx.Link.browser) || !h.liveLink(r.Context(), tx.Link) {
+		if !sameOIDCSecret(tx.Link.browser, linkBrowser(r)) || !h.liveLink(r.Context(), tx.Link) {
 			h.emitAudit("oidc.link.completed", "rejected", h.config.IssuerURI, "", tx.Link.userID, "invalid_or_ineligible_intent")
 			h.writeCanonicalError(w, r, "link_invalid")
 			return
@@ -701,7 +750,7 @@ func (h *OIDCHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	exchangeCode, err := h.exchangeStore.create(token, ip)
+	exchangeCode, err := h.exchangeStore.create(token, tx.Browser)
 	if err != nil {
 		_ = h.store.DeleteSession(ctx, token)
 		h.emitAudit("oidc.session.issued", "failed", h.config.IssuerURI, hash, user.ID, "exchange_store_full")
@@ -753,7 +802,7 @@ func (h *OIDCHandler) HandleExchange(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	token, ok := h.exchangeStore.consume(req.Code, clientIP(r))
+	token, ok := h.exchangeStore.consume(req.Code, browserBinding(r))
 	if !ok {
 		h.emitAudit("oidc.exchange", "rejected", "", "", "", "invalid_or_replayed_code")
 		http.Error(w, "invalid exchange code", http.StatusBadRequest)
@@ -1021,9 +1070,9 @@ func generateState() (string, error) {
 	return base64.URLEncoding.EncodeToString(b), nil
 }
 
-func sameOIDCState(cookieState, callbackState string) bool {
-	if cookieState == "" || len(cookieState) != len(callbackState) {
+func sameOIDCSecret(a, b string) bool {
+	if a == "" || len(a) != len(b) {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(cookieState), []byte(callbackState)) == 1
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }

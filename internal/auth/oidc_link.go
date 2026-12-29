@@ -16,7 +16,7 @@ import (
 
 const (
 	oidcLinkCookie = "oidc_link_browser"
-	oidcLinkPath   = "/api/v1/auth/oidc"
+	oidcLinkPath   = oidcAPIPath
 	oidcLinkPage   = "/settings?tab=auth&oidc_link="
 	oidcLinkTTL    = 5 * time.Minute
 )
@@ -69,7 +69,7 @@ func (s *oidcLinkStore) consume(token, browser string) *oidcLinkIntent {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	intent := s.intents[token]
-	if intent == nil || !sameOIDCState(intent.browser, browser) {
+	if intent == nil || !sameOIDCSecret(intent.browser, browser) {
 		return nil
 	}
 	delete(s.intents, token)
