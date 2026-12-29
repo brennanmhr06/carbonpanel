@@ -164,10 +164,10 @@ func NormalizeOIDCFrontendURL(raw string) (string, error) {
 		return "", nil
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		return "", fmt.Errorf("oidc frontend_url must be an absolute http(s) URL")
 	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", fmt.Errorf("oidc frontend_url must not contain credentials, a query, or a fragment")
 	}
 	return strings.TrimRight(u.String(), "/"), nil

@@ -22,6 +22,8 @@ func TestNormalizeOIDCFrontendURL(t *testing.T) {
 		{"ftp://localhost:5174", "", true},
 		{"http://user:pass@localhost:5174", "", true},
 		{"http://localhost:5174?x=1", "", true},
+		{"https://panel.example.test/ui?", "", true},
+		{"https://:443", "", true},
 		{"http://localhost:5174/#frag", "", true},
 	}
 	for _, tc := range tests {
